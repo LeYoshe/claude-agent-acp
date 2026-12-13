@@ -20,6 +20,7 @@
  * instead: a busy one, one whose restart or model list refresh still runs,
  * one whose refresh fails, and one whose setup has not answered yet.
  */
+import { randomUUID } from "node:crypto";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { AccountInfo, ModelInfo } from "@anthropic-ai/claude-agent-sdk";
@@ -52,6 +53,7 @@ import {
   withListedModels,
 } from "../providers.js";
 import { routedModels } from "../model-list.js";
+import { cliLoginMethod, cliLoginMethods, runCliLogin, type CliLoginMethod } from "../cli-login.js";
 import { v2AuthMethod } from "./initialize.js";
 
 /** The route of a session that starts now. */
@@ -120,9 +122,13 @@ export class V2Auth {
    * `SessionRestarts.track`).
    */
   private routeChanges = 0;
+  /** Whether the client can show a page and ask for a code (see `cli-login.ts`). */
+  private canAskCode = false;
+  /** The login that runs the CLI, if one is under way: a new one replaces it. */
+  private cliLogin?: AbortController;
 
   constructor(
-    ctx: v2.AgentContext,
+    private readonly ctx: v2.AgentContext,
     private readonly logger: Logger,
     private readonly events: AuthEvents,
   ) {
@@ -147,11 +153,17 @@ export class V2Auth {
     _meta: { authStatus: Record<string, never> };
   } {
     void this.status.probe();
+    this.canAskCode =
+      capabilities?.elicitation?.url != null && capabilities?.elicitation?.form != null;
     return {
       authMethods: [
         // v2 advertises terminal logins only to a client with `auth.terminal`.
         ...(capabilities?.auth?.terminal != null
           ? terminalAuthMethods({ terminal: true, metaTerminal: false })
+          : []),
+        // Run by the agent: the client shows the page and asks for the code.
+        ...(this.canAskCode
+          ? cliLoginMethods().map(({ id, name, description }) => ({ id, name, description }))
           : []),
         // Only offered when the client advertises `auth._meta.gateway`.
         ...(capabilities?.auth?._meta?.gateway === true ? gatewayAuthMethods() : []),
@@ -168,8 +180,30 @@ export class V2Auth {
     return this.status.status();
   }
 
-  /** `auth/login`: a gateway login. The terminal logins are the client's to run. */
-  login(params: v2.LoginAuthRequest): v2.LoginAuthResponse {
+  /**
+   * `auth/login`: a gateway login, or one the agent runs with the CLI (it asks
+   * the person for a page and a code). The terminal logins are the client's
+   * to run.
+   */
+  async login(
+    params: v2.LoginAuthRequest,
+    requestId: v2.RequestId | null,
+    signal: AbortSignal,
+  ): Promise<v2.LoginAuthResponse> {
+    const cli = cliLoginMethod(params.methodId);
+    if (cli !== undefined) {
+      if (!this.canAskCode) {
+        throw RequestError.invalidParams(
+          { methodId: params.methodId },
+          `${params.methodId} needs a client that can show a page and ask for a code`,
+        );
+      }
+      if (requestId === null) {
+        throw RequestError.invalidRequest({}, "auth/login needs a request id to ask the person");
+      }
+      await this.loginWithCli(cli, requestId, signal);
+      return {};
+    }
     if (!isGatewayAuthMethod(params.methodId)) {
       const terminal = terminalAuthMethods({ terminal: true, metaTerminal: false });
       if (terminal.some((method) => method.id === params.methodId)) {
@@ -189,6 +223,99 @@ export class V2Auth {
     this.status.changed();
     this.status.set(gatewayAuthStatus(gatewayRequestToProviderConfig(this.gatewayLogin)?.baseUrl));
     return {};
+  }
+
+  /**
+   * Runs `claude auth login` for the person, whose page and code come through
+   * elicitations of the `auth/login` request. A login that starts while one
+   * runs replaces it, so the person can ask again for a page.
+   */
+  private async loginWithCli(
+    method: CliLoginMethod,
+    requestId: v2.RequestId,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.cliLogin?.abort();
+    const replaced = new AbortController();
+    this.cliLogin = replaced;
+    const elicitationId = randomUUID();
+    const elicit = (request: Record<string, unknown>, cancellationSignal: AbortSignal) =>
+      this.ctx.request(
+        v2.methods.client.elicitation.create,
+        { requestId, ...request } as v2.CreateElicitationRequest,
+        { cancellationSignal, stopWaitingOnCancel: true },
+      );
+    try {
+      await runCliLogin(
+        method,
+        {
+          ask: async (url, asking) => {
+            // Both at once, so the page can be copied and the code given
+            // without opening it here. Declining one withdraws the other.
+            const withdrawn = new AbortController();
+            const both = AbortSignal.any([asking, withdrawn.signal]);
+            let declined = false;
+            const decline = () => {
+              declined = true;
+              withdrawn.abort();
+            };
+            const page = elicit(
+              {
+                mode: "url",
+                elicitationId,
+                url,
+                message: `Sign in with ${method.name} on this page. It shows a code: copy it.`,
+              },
+              both,
+            ).then((answer) => {
+              if (answer.action !== "accept") decline();
+            });
+            const form = elicit(
+              {
+                mode: "form",
+                message: "Paste the code the page showed.",
+                requestedSchema: {
+                  type: "object",
+                  properties: { code: { type: "string", title: "Code" } },
+                  required: ["code"],
+                },
+              },
+              both,
+            ).then((answer) => {
+              const content = answer.action === "accept" ? answer.content : undefined;
+              const code = (content as Record<string, unknown> | null | undefined)?.code;
+              if (typeof code === "string" && code.trim() !== "") return code;
+              decline();
+              return undefined;
+            });
+            // A request withdrawn by `both` rejects: that is not a failure.
+            const code = await form.catch((error: unknown) => {
+              if (both.aborted) return undefined;
+              throw error;
+            });
+            // The page is not waited for once the code is in: a client that
+            // opened it elsewhere may never answer.
+            withdrawn.abort();
+            await page.catch((error: unknown) => {
+              if (!both.aborted) throw error;
+            });
+            return declined ? undefined : code;
+          },
+          finished: () => {
+            void this.ctx
+              .notify(v2.methods.client.elicitation.complete, { elicitationId })
+              .catch((error: unknown) => this.logger.error("elicitation/complete failed", error));
+          },
+        },
+        AbortSignal.any([signal, replaced.signal]),
+      );
+    } finally {
+      if (this.cliLogin === replaced) this.cliLogin = undefined;
+    }
+    // The CLI wrote the credentials: say who is signed in. A session needs no
+    // restart, as after a plain CLI login.
+    this.status.changed();
+    if (!(await this.status.probe({ fresh: true }))) this.status.set(notLoggedInAuthStatus());
   }
 
   /**
