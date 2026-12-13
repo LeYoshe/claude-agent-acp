@@ -183,7 +183,9 @@ export function v2AgentApp(
       })
       .onNotification(v2.methods.agent.mcp.message, mcp.handleNotification)
       .onRequest(v2.methods.agent.initialize, ({ params }) => agent.initialize(params))
-      .onRequest(v2.methods.agent.auth.login, ({ params }) => agent.auth.login(params))
+      .onRequest(v2.methods.agent.auth.login, ({ params, requestId, signal }) =>
+        agent.auth.login(params, requestId, signal),
+      )
       .onRequest(v2.methods.agent.auth.logout, () => agent.auth.logout())
       .onRequest(v2.methods.agent.auth.status, () => agent.auth.authStatus())
       .onRequest(v2.methods.agent.quota.status, () => agent.quotaStatus())

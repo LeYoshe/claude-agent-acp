@@ -686,6 +686,115 @@ describe("ACP v2 core", () => {
     );
   });
 
+  describe("signing in with a page and a code", () => {
+    const initialize = (capabilities: v2.ClientCapabilities) => (agent: v2.ClientContext) =>
+      agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities,
+      });
+
+    it("is offered to a client that shows pages and forms, not to one that does not", async () => {
+      const plain = await v2Client().connect(initialize({}));
+      expect((plain.authMethods ?? []).map((method) => method.methodId)).not.toContain(
+        "claude-ai-code",
+      );
+      const asking = await v2Client().connect(initialize({ elicitation: { form: {}, url: {} } }));
+      expect((asking.authMethods ?? []).map((method) => [method.methodId, method.type])).toEqual(
+        expect.arrayContaining([
+          ["claude-ai-code", "agent"],
+          ["console-code", "agent"],
+        ]),
+      );
+    });
+
+    it("runs the CLI, asks for its page and the code on the login request, and says when it is done", async () => {
+      const directory = await mkdtemp(path.join(os.tmpdir(), "v2-login-"));
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      const cli = path.join(directory, "claude");
+      await writeFile(
+        cli,
+        `#!/bin/sh
+case "$1 $2" in
+  "auth status") echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;
+esac
+echo "https://claude.ai/oauth/authorize?state=abc"
+read code
+[ "$code" = "good" ] && exit 0
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const client = v2Client({
+        answerElicitation: (request) =>
+          request.mode === "url"
+            ? { action: "accept" }
+            : { action: "accept", content: { code: "good" } },
+      });
+      await client.connect(async (agent) => {
+        await initialize({ elicitation: { form: {}, url: {} } })(agent);
+        const requested = agent.request(v2.methods.agent.auth.login, {
+          methodId: "claude-ai-code",
+        });
+        await expect(requested).resolves.toEqual({});
+      });
+      expect(client.elicitations.map((request) => request.mode)).toEqual(["url", "form"]);
+      const [page, form] = client.elicitations as [
+        Extract<v2.CreateElicitationRequest, { mode: "url" }>,
+        Extract<v2.CreateElicitationRequest, { mode: "form" }>,
+      ];
+      expect(page.url).toBe("https://claude.ai/oauth/authorize?state=abc");
+      // Both belong to the login request, not to a session.
+      expect("requestId" in page && "requestId" in form).toBe(true);
+      expect("sessionId" in page).toBe(false);
+      expect(client.completedElicitations).toEqual([page.elicitationId]);
+    });
+
+    it("asks for the page and the code together, and does not wait for a page that is never opened here", async () => {
+      const directory = await mkdtemp(path.join(os.tmpdir(), "v2-login-"));
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      const cli = path.join(directory, "claude");
+      await writeFile(
+        cli,
+        `#!/bin/sh
+case "$1 $2" in
+  "auth status") echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;
+esac
+echo "https://claude.ai/oauth/authorize?state=abc"
+read code
+[ "$code" = "good" ] && exit 0
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      // The person copies the link and signs in on another device: the page
+      // request is never answered, and the code comes alone.
+      const client = v2Client({
+        answerElicitation: (request, signal) =>
+          request.mode === "url"
+            ? new Promise<v2.CreateElicitationResponse>((resolve) =>
+                signal.addEventListener("abort", () => resolve({ action: "cancel" })),
+              )
+            : { action: "accept", content: { code: "good" } },
+      });
+      await client.connect(async (agent) => {
+        await initialize({ elicitation: { form: {}, url: {} } })(agent);
+        await expect(
+          agent.request(v2.methods.agent.auth.login, { methodId: "claude-ai-code" }),
+        ).resolves.toEqual({});
+      });
+      expect(client.elicitations.map((request) => request.mode).sort()).toEqual(["form", "url"]);
+    });
+  });
+
   describe("under a policy that only Claude Code reports", () => {
     /** The user settings, which this process resolves, and Claude Code's report of them under `policy`. */
     const settingsUnderPolicy = async (user: Settings, policy: Settings, model?: string) => {
